@@ -1,3 +1,4 @@
+import { launchChromeWindow, openPersistentChrome } from "./lib/chrome-login.mjs";
 import {
   KEYFROM,
   LOGIN_TIMEOUT_MS,
@@ -207,10 +208,14 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
           label: "LobsterAI 账号（浏览器登录）",
           async authorize(_inputs, { signal } = {}) {
             try {
+              // isolated-chrome-login v1: 自启独立 Google Chrome（绝不交宿主默认浏览器 Edge）
               const flow = await beginBrowserLogin({ signal });
+              const win = await launchChromeWindow({ startUrl: flow.url, namespace: "lobsterai-login" });
+              signal?.addEventListener?.("abort", () => win.close(), { once: true });
               return {
-                url: flow.url,
-                instructions: "请在浏览器中登录 LobsterAI；完成后会自动返回 Magpie。",
+                url: "",
+                opened: true,
+                instructions: "已为你打开独立的 Google Chrome 窗口，请在其中登录 LobsterAI（不使用默认浏览器/Edge），完成后自动导入。",
                 method: "auto",
                 async callback(_code, callbackOptions = {}) {
                   try {
@@ -223,6 +228,7 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
                       error: error instanceof Error ? error.message : String(error),
                     };
                   } finally {
+                    await win.close();
                     await flow.close();
                   }
                 },
@@ -346,18 +352,32 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
         try {
           return await claimDailyCheckIn({ getAuth, client, fetchImpl: fetch });
         } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (/滑块|人机验证|安全验证|aliyun_waf|captcha/i.test(msg)) return { outcome: "captcha", message: msg.slice(0, 240) };
+          if (/429|过于频繁|请求频繁|too many requests|rate.?limit/i.test(msg)) return { outcome: "failed", until: Date.now() + 3600_000, message: (msg + "（已延迟重试避免风控）").slice(0, 240) };
           return {
             outcome: "failed",
-            message: error instanceof Error ? error.message : String(error),
+            message: msg.slice(0, 280),
             ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
           };
         }
       },
 
+      async action(getAuth, _prov, { id } = {}) {
+        if (id === "open_browser") {
+          const auth = await readAuth(getAuth);
+          const uid = auth?.uid || auth?.userId || auth?.metadata?.userId || auth?.refresh?.slice(-12) || "main";
+          openPersistentChrome({ namespace: "lobsterai", uid, url: "https://lobsterai.youdao.com/" });
+          return { message: "已打开该账号专属 Google Chrome 窗口" };
+        }
+        return { message: "未知操作" };
+      },
+
       async usage(getAuth) {
         const auth = await readAuth(getAuth);
+        const withActions = (obj) => ({ actions: [{ id: "open_browser", label: "打开独立谷歌浏览器" }], ...obj });
         if (!auth?.access && !auth?.refresh) {
-          return { error: "LobsterAI 未登录", windows: [], signIn: "kept" };
+          return withActions({ error: "LobsterAI 未登录", windows: [], signIn: "kept" });
         }
         try {
           const response = await authorizedFetch(
@@ -384,16 +404,16 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
               signIn: renewed ? "renewed" : "kept",
             };
           }
-          return {
+          return withActions({
             ...normalizeQuota(body.data, latest ?? auth, profile),
             signIn: renewed ? "renewed" : "kept",
-          };
+          });
         } catch (error) {
-          return {
+          return withActions({
             error: error instanceof Error ? error.message : String(error),
             windows: [],
             ...(error?.signIn === "expired" ? { signIn: "expired" } : { signIn: "kept" }),
-          };
+          });
         }
       },
     },
