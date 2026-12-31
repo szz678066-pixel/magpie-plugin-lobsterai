@@ -1,0 +1,11 @@
+{
+  "package": "magpie-plugin-lobsterai",
+  "name": "LobsterAI",
+  "providers": [
+    "lobsterai"
+  ],
+  "summary": {
+    "en": "LobsterAI provider for Magpie with crash-safe exact-slot refresh token rotation.",
+    "zh": "网易有道 LobsterAI 供应商插件：修复多账号续期写死主槽串号、写盘失败静默吞掉导致轮换 RT 丢失的官方严重 bug；新增跨进程刷新锁与轮换台账落盘、40302 封禁号停止无效重试。"
+  }
+}
