@@ -29,7 +29,7 @@ import {
   staticConfigModels,
 } from "./lib/catalog.mjs";
 import { authorizedFetch, requestHeaders } from "./lib/request.mjs";
-import { claimDailyCheckIn } from "./lib/checkin.mjs";
+import { claimDailyCheckIn, nextLocalMidnight } from "./lib/checkin.mjs";
 import { isExpiredCode, normalizeQuota } from "./lib/usage.mjs";
 import { firstString, parseJson } from "./lib/util.mjs";
 
@@ -345,20 +345,62 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
       // magpie's own hook: claims LobsterAI's daily check-in credits, once a day
       // per account while Settings › Usage › Plugins has it on.
       async checkin(getAuth) {
+        const nextMidnight = () => Date.parse(nextLocalMidnight());
+        const nextMorning = () => {
+          // Give an actionable morning retry window (~6-12h) rather than hammering.
+          const t = Date.now() + 6 * 3600_000;
+          return Math.max(t, Math.min(nextMidnight(), t + 6 * 3600_000));
+        };
         const auth = await readAuth(getAuth);
         if (!auth?.access && !auth?.refresh) {
-          return { outcome: "failed", message: "LobsterAI 未登录", signIn: "expired" };
+          // Go checkin.go: expired sign-in must settle for the day (no 30m failed retry).
+          return { outcome: "inactive", signIn: "expired", until: nextMidnight(), message: "LobsterAI 未登录或登录已失效，请重新登录" };
         }
         try {
-          return await claimDailyCheckIn({ getAuth, client, fetchImpl: fetch });
+          const result = await claimDailyCheckIn({ getAuth, client, fetchImpl: fetch });
+          if (result && !result.until) result.until = nextMidnight();
+          return result;
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
-          if (/滑块|人机验证|安全验证|aliyun_waf|captcha/i.test(msg)) return { outcome: "captcha", message: msg.slice(0, 240) };
-          if (/429|过于频繁|请求频繁|too many requests|rate.?limit/i.test(msg)) return { outcome: "failed", until: Date.now() + 3600_000, message: (msg + "（已延迟重试避免风控）").slice(0, 240) };
+          const status = Number(error?.status ?? 0);
+          // WAF / slider captcha: non-retrying outcome for the day (Go checkin.go waits on user),
+          // with a non-empty until for the card and explicit kept sign-in so 403 never marks expired.
+          if (/滑块|人机验证|安全验证|aliyun_waf|captcha|punish|验证失败/i.test(msg) || (status === 403 && !error?.signIn)) {
+            return {
+              outcome: "captcha",
+              signIn: "kept",
+              until: nextMorning(),
+              message: `${msg.slice(0, 180)}（请在官方客户端完成滑块/安全验证后手动重试，今日不再自动重刷）`.slice(0, 280),
+            };
+          }
+          // Concurrent slot/process renewal or local lock contention: hold 20 minutes with signIn kept.
+          if (/锁|lock|renewing|in.?progress|concurrent|占用|EEXIST/i.test(msg) && status !== 401) {
+            return {
+              outcome: "failed",
+              signIn: "kept",
+              until: Date.now() + 20 * 60_000,
+              message: `${msg.slice(0, 200)}（锁冲突退避 20 分钟后重试）`.slice(0, 280),
+            };
+          }
+          if (status === 429 || Number(error?.code) === 429 || /429|过于频繁|请求频繁|too many requests|rate.?limit/i.test(msg)) {
+            const ra = Number(error?.retryAfter);
+            const backoffMs = Number.isFinite(ra) && ra > 0 ? Math.min(2 * 3600_000, Math.max(1800_000, ra * 1000)) : 3600_000;
+            return { outcome: "failed", signIn: "kept", until: Date.now() + backoffMs, message: (msg + "（已延迟重试避免风控）").slice(0, 240) };
+          }
+          if (error?.signIn === "expired") {
+            return {
+              outcome: "inactive",
+              signIn: "expired",
+              until: nextMidnight(),
+              message: `登录态已失效，请在账号页重新登录：${msg.slice(0, 180)}`,
+            };
+          }
+          const backoffMs = status >= 500 || status === 0 ? 60 * 60_000 : 2 * 3600_000;
           return {
             outcome: "failed",
+            signIn: "kept",
+            until: Date.now() + backoffMs,
             message: msg.slice(0, 280),
-            ...(error?.signIn === "expired" ? { signIn: "expired" } : {}),
           };
         }
       },
