@@ -28,6 +28,7 @@ import {
   rememberServerModels,
   staticConfigModels,
 } from "./lib/catalog.mjs";
+import { createHash as __lbCreateHash } from "node:crypto";
 import { authorizedFetch, requestHeaders } from "./lib/request.mjs";
 import { claimDailyCheckIn, nextLocalMidnight } from "./lib/checkin.mjs";
 import { isExpiredCode, normalizeQuota } from "./lib/usage.mjs";
@@ -47,7 +48,11 @@ function withQuery(path) {
 function sessionHeader(value) {
   const raw = firstString(value);
   if (!raw) return "";
-  return raw.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, MAX_SESSION_HEADER_LENGTH);
+  const safePrefix = raw.replace(/[^a-zA-Z0-9_.:-]/g, "_");
+  if (safePrefix === raw && raw.length <= MAX_SESSION_HEADER_LENGTH && !/^magpie-[0-9a-f]{24}$/.test(raw)) return raw;
+  if (/^magpie-[0-9a-f]{24}$/.test(raw)) return "";
+  const suffix = __lbCreateHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `${safePrefix.slice(0, Math.max(0, MAX_SESSION_HEADER_LENGTH - suffix.length - 1))}_${suffix}`;
 }
 
 async function responseJson(response) {
@@ -327,7 +332,14 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
           baseURL: PROXY_BASE,
           apiKey: "lobsterai",
           async fetch(input, init = {}) {
-            return authorizedFetch(input, init, ctx);
+            const merged = new Headers(input instanceof Request ? input.headers : undefined);
+            new Headers(init?.headers || {}).forEach((v, k) => merged.set(k, v));
+            if (!merged.get("x-lobster-session-id")) {
+              const hostSess = merged.get("x-magpie-session") || merged.get("x-session-id") || "";
+              const sid = sessionHeader(hostSess) || sessionHeader(`anon-${crypto.randomUUID()}`);
+              merged.set("x-lobster-session-id", sid);
+            }
+            return authorizedFetch(input, { ...init, headers: merged }, ctx);
           },
         };
       },
