@@ -29,6 +29,7 @@ import {
   staticConfigModels,
 } from "./lib/catalog.mjs";
 import { createHash as __lbCreateHash } from "node:crypto";
+import { getRiskBan } from "./lib/risk-ban.mjs"
 import { authorizedFetch, requestHeaders } from "./lib/request.mjs";
 import { claimDailyCheckIn, nextLocalMidnight } from "./lib/checkin.mjs";
 import { isExpiredCode, normalizeQuota } from "./lib/usage.mjs";
@@ -364,6 +365,12 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
           return Math.max(t, Math.min(nextMidnight(), t + 6 * 3600_000));
         };
         const auth = await readAuth(getAuth);
+        const banC = getRiskBan(auth);
+        if (banC) {
+          const untilMs = Number(banC.untilMs);
+          const whenText = new Date(untilMs).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+          return { outcome: "inactive", until: Math.min(untilMs, nextMorning()), signIn: "kept", message: `风控临时冷却中，预计 ${whenText} 恢复（已暂停请求保护账号）` };
+        }
         if (!auth?.access && !auth?.refresh) {
           // Go checkin.go: expired sign-in must settle for the day (no 30m failed retry).
           return { outcome: "inactive", signIn: "expired", until: nextMidnight(), message: "LobsterAI 未登录或登录已失效，请重新登录" };
@@ -430,6 +437,21 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
       async usage(getAuth) {
         const auth = await readAuth(getAuth);
         const withActions = (obj) => ({ actions: [{ id: "open_browser", label: "打开独立谷歌浏览器" }], ...obj });
+        const banU = getRiskBan(auth);
+        if (banU) {
+          const whenText = new Date(Number(banU.untilMs)).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+          return withActions({
+            plan: "风控临时冷却中",
+            windows: [{
+              name: "风控冷却",
+              aside: true,
+              balance: 0,
+              balanceText: `临时限制中，预计 ${whenText} 自动恢复`,
+              display: `临时限制中，预计 ${whenText} 自动恢复`,
+            }],
+            signIn: "kept",
+          });
+        }
         if (!auth?.access && !auth?.refresh) {
           return withActions({ error: "LobsterAI 未登录", windows: [], signIn: "kept" });
         }
