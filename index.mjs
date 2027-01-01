@@ -498,7 +498,29 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
         const have = provider?.models ?? {};
-        if (!auth?.access && !auth?.refresh) return have;
+        const buildFallback = (markFb) => {
+          const stat = staticConfigModels();
+          const out = {};
+          for (const id of new Set([...Object.keys(stat), ...Object.keys(have)])) {
+            const info = modelInfo(id);
+            const prior = { ...(stat[id] || {}), ...(have[id] || {}), id };
+            if (info) {
+              delete prior.rate;
+              delete prior.free;
+              out[id] = magpieModel(info, prior);
+            } else {
+              out[id] = prior;
+            }
+            const s = stat[id];
+            if (s) {
+              if (!(Number(out[id].rate) > 0) && Number(s.rate) > 0) out[id].rate = s.rate;
+              if (out[id].free !== true && s.free === true) out[id].free = true;
+            }
+          }
+          if (markFb) Object.defineProperty(out, Symbol.for("magpie.fellBack"), { value: true, configurable: true });
+          return out;
+        };
+        if (!auth?.access && !auth?.refresh) return buildFallback(false);
         try {
           const response = await authorizedFetch(
             withQuery(MODELS_PATH),
@@ -513,14 +535,14 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
             );
           }
           if (!response.ok || !body || body.code !== 0 || !Array.isArray(body.data)) {
-            return have;
+            return buildFallback(true);
           }
           const accessible = body.data.filter(
             (model) =>
               model?.accessible !== false &&
               !VIRTUAL_MODELS.has(String(model?.modelId ?? model?.id ?? "")),
           );
-          if (accessible.length === 0) return have;
+          if (accessible.length === 0) return buildFallback(true);
           rememberServerModels(accessible);
           const out = {};
           for (const raw of accessible) {
@@ -528,10 +550,10 @@ export async function LobsterAIAuthPlugin({ client, magpie } = {}) {
             if (!info) continue;
             out[info.id] = magpieModel(info, have[info.id]);
           }
-          return Object.keys(out).length > 0 ? out : have;
+          return Object.keys(out).length > 0 ? out : buildFallback(true);
         } catch (error) {
           if (error?.signIn === "expired") throw error;
-          return have;
+          return buildFallback(true);
         }
       },
     },
